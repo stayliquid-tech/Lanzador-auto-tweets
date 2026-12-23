@@ -1,6 +1,6 @@
 // Lanzador de tweets — dos bots en el mismo panel:
 //   · Noticiero VOID: lee el RSS de noticierovoid.com y tuitea noticias por temas.
-//   · StayLiquid: tuitea las buenas operaciones del bot de stayliquid.tech, noticias de memecoins
+//   · StayLiquid: tuitea las operaciones cerradas de la wallet que sigue stayliquid.tech, noticias de memecoins
 //     y cripto de noticierovoid.com, y promoción de la app.
 // Cada bot tiene su cuenta de X, su app de X (sus créditos), su plan, su presupuesto y su interruptor.
 // Cada tweet es AUTOMÁTICO (sale solo a su hora) o MANUAL (espera a que pulses Publicar).
@@ -8,8 +8,11 @@
 import { DurableObject } from "cloudflare:workers";
 import APP_HTML from "./app.html";
 import { writeWithAI, isClaudeModel, CLAUDE_DEFAULT_MODEL, PROVIDERS } from "./ia.js";
-import { brakeProblems, hasLink, stripBareDomains, BrakeError } from "./frenos.js";
-import { summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES, TERMINAL_ON } from "./plantillas.js";
+import { brakeProblems, hasLink, stripBareDomains, BrakeError, tradeTweetProblems } from "./frenos.js";
+import {
+  summarizeCloses, terminalTweet, terminalFacts, statsFromFacts, promoFacts, PROMO_ANGLES, SL_PROMPT_RULES,
+  TRADE_TWEET_MODES, pickTradeCloses, tradeTweet, tradeFacts
+} from "./plantillas.js";
 import { coinsIn, clashes } from "./reparto.js";
 import { sendHeartbeat } from "./latido.js";
 
@@ -100,7 +103,7 @@ const BOTS = {
     prefix: "stayliquid:",
     env: { key: "SL_X_CONSUMER_KEY", secret: "SL_X_CONSUMER_SECRET", token: "SL_X_ACCESS_TOKEN", tokenSecret: "SL_X_ACCESS_TOKEN_SECRET" },
     topics: {
-      trades: { label: "Operaciones del bot (apagado hasta que cambie la regla 4)", emoji: "📊" },
+      trades: { label: "Operaciones de la wallet que sigue StayLiquid (siempre a mano, regla 4)", emoji: "📊" },
       memecoins: { label: "Noticias de memecoins", emoji: "🐸" },
       crypto: { label: "Noticias cripto (las publica el Noticiero VOID)", emoji: "🪙" },
       promo: { label: "Promoción de StayLiquid", emoji: "📣" }
@@ -110,9 +113,12 @@ const BOTS = {
       monthlyBudgetEur: 10,
       minMinutesBetween: 60,
       aiProvider: "claude",
+      newTweetsMode: "manual",   // regla 4: toda pieza la revisa una persona antes de salir; el auto lo pone una persona
+      tradeTweets: "off",        // el tweet de operaciones: "off", "summary", "each" o "wins" (TRADE_TWEET_MODES)
       topicPlan: { trades: 0, memecoins: 2, crypto: 0, promo: 1 },   // G1, 12-dic: sin operaciones y sin cripto general
       appUrl: "https://stayliquid.tech",
       historyUrl: "https://stayliquid.tech/api/copy/history",
+      historyPageUrl: "https://stayliquid.tech/copy-trading",   // el registro de operaciones que enlaza cada tweet de operaciones
       terminalHours: 24,         // el tweet del terminal resume todas las operaciones cerradas en estas horas
       minTradeSol: 0.2           // el mejor y el peor % solo miran compras de al menos esto (con menos, el % no dice nada)
     }
@@ -290,7 +296,7 @@ async function route(request, url, env, bot) {
       "SELECT * FROM tweets WHERE bot=? AND status IN ('pending','error') AND article_url IS NOT NULL ORDER BY scheduled_at IS NULL, scheduled_at, id"
     ).bind(bot).all();
     // Los de operaciones que están parados no se van a poder rehacer: ni se intentan ni cuentan en el tope del clic.
-    const todo = (rows.results || []).filter(t => !tradesBlock(t) && looksSpanish(t.text) !== (cfg.language === "es"));
+    const todo = (rows.results || []).filter(t => !tradesBlock(t, cfg) &&looksSpanish(t.text) !== (cfg.language === "es"));
     // Uno que no se puede rehacer (por ejemplo, el texto nuevo rompe los frenos) se salta:
     // si parase aquí, ese mismo tweet taparía a los demás en cada intento.
     let done = 0;
@@ -413,7 +419,7 @@ async function tweetAction(env, bot, id, action, body) {
   if (action === "edit") {
     const text = cleanText(body.text);
     checkLength(text);
-    if (tradesBlock(tweet) && text !== cleanText(tweet.text)) {
+    if (tradesBlock(tweet, await getConfig(env, bot)) && text !== cleanText(tweet.text)) {
       // Un tweet de operaciones parado que una persona reescribe pasa a ser suyo, escrito a mano: así «edítalo» es
       // de verdad una salida (los frenos se siguen mirando al publicar). Guardarlo sin cambiarlo no lo libera.
       await env.DB.prepare("UPDATE tweets SET text=?, has_link=?, article_url=NULL, article_title='Escrito a mano' WHERE id=?")
@@ -427,6 +433,7 @@ async function tweetAction(env, bot, id, action, body) {
 
   if (action === "mode") {
     const mode = body.mode === "manual" ? "manual" : "auto";
+    if (mode === "auto" && isBotTradesTweet(tweet)) throw new UserError(`No se pasa a automático: ${BY_HAND}.`);
     if (mode === "auto") checkFutureTime(body.scheduledAt);
     await env.DB.prepare("UPDATE tweets SET mode=?, status='pending', error=NULL, scheduled_at=NULL WHERE id=?")
       .bind(mode, id).run();
@@ -635,8 +642,12 @@ async function publishTweet(env, tweet, { manual }) {
   // Frenos de StayLiquid (regla 4): también para los tweets que ya estaban en la cola antes de este cambio.
   if (bot === "stayliquid") {
     const problems = brakeProblems(tweet.text);
-    const blocked = tradesBlock(tweet);
+    const blocked = tradesBlock(tweet, cfg);
     if (blocked) problems.push(blocked);
+    else if (isBotTradesTweet(tweet)) {
+      if (!manual) problems.push(BY_HAND);
+      problems.push(...tradeTweetProblems(tweet.text, { historyUrl: cfg.historyPageUrl }));
+    }
     if (problems.length) {
       const message = `No se publica: ${problems.join("; ")}. Edítalo o bórralo.`;
       await env.DB.prepare("UPDATE tweets SET status='error', error=? WHERE id=? AND status IN ('pending','error')").bind(message, tweet.id).run();
@@ -875,9 +886,11 @@ async function collectMaterial(env, bot, cfg, topicFilter) {
         items.push({ ...a, key: a.url, url: cfg.appUrl, topic: "memecoins" });
       }
     }
-    if (wants("trades") && TERMINAL_ON) {
+    if (wants("trades") && cfg.tradeTweets !== "off") {
       try {
-        items.push(...await fetchTerminalSummary(env, bot, cfg));
+        items.push(...(cfg.tradeTweets === "summary"
+          ? await fetchTerminalSummary(env, bot, cfg)
+          : await fetchTradeItems(env, bot, cfg, { winsOnly: cfg.tradeTweets === "wins" })));
       } catch (error) {
         await log(env, bot, "warn", `No se pudieron leer las operaciones de stayliquid.tech: ${error.message || error}`);
       }
@@ -904,7 +917,7 @@ async function freeOfOtherBot(env, bot, articles) {
   return articles.filter(a => !usedLinks.has(a.url) && !usedEver.has(a.url) && !clashes(coinsIn(a.title), usedCoins));
 }
 
-// El terminal en vivo: resumen de las operaciones cerradas del bot, ganen o pierdan (historial público de
+// El terminal en vivo: resumen de las operaciones cerradas de la wallet que sigue la web, ganen o pierdan (historial de
 // stayliquid.tech). Uno nuevo cada vez que se cierra una operación; el texto es una plantilla fija (plantillas.js),
 // sin IA, para que cada cifra salga tal cual, con su fuente y diciendo que es bruta.
 async function fetchTerminalSummary(env, bot, cfg) {
@@ -924,13 +937,38 @@ async function fetchTerminalSummary(env, bot, cfg) {
   return [{
     topic: "trades",
     key,
-    url: cfg.appUrl,                 // el enlace es la fuente: el historial público está en la web
+    url: cfg.historyPageUrl,         // el enlace es la fuente: el registro de operaciones, con ganancias y pérdidas
     alwaysLink: true,
     title: `StayLiquid live terminal: ${stats.n} closed trades in ${stats.windowHours}h`,
     description: "",
     facts: terminalFacts(stats),
     stats
   }];
+}
+
+// Un tweet por operación cerrada (todas, o solo las ganadoras con «wins»), cada una con su hora para
+// buscarla en el registro, una sola vez por operación. Plantilla fija (plantillas.js), sin IA. La regla 4 deja publicar
+// las operaciones del bot de StayLiquid; estas son de una wallet que se sigue, así que falta el sí de los tres socios.
+async function fetchTradeItems(env, bot, cfg, { winsOnly }) {
+  const history = await fetchStayLiquidHistory(cfg);
+  const closes = pickTradeCloses(computeCloses(history.items || []), {
+    now: Date.now(), windowHours: Number(cfg.terminalHours) || 24, minSol: Number(cfg.minTradeSol) || 0, winsOnly
+  }).filter(c => c.sig);
+  const keyOf = c => `stayliquid:trade:${c.sig}`;
+  const used = await usedKeys(env, bot, closes.map(keyOf));
+  return closes.filter(c => !used.has(keyOf(c))).map(c => {
+    const facts = tradeFacts(c);
+    return {
+      topic: "trades",
+      key: keyOf(c),
+      url: cfg.historyPageUrl,
+      alwaysLink: true,
+      title: `Closed trade ${String(c.sig).slice(0, 8)}`,
+      description: "",
+      facts,
+      stats: statsFromFacts(facts.join("\n"))
+    };
+  });
 }
 
 async function fetchStayLiquidHistory(cfg) {
@@ -943,26 +981,33 @@ async function fetchStayLiquidHistory(cfg) {
 }
 
 // Junta compras y ventas por token: una posición se cierra cuando se vende el 100 %.
+// La web detalla unas 300 operaciones: si parte de lo vendido se compró antes, el coste sale corto y la ganancia,
+// inflada (el 22-dic, un +374 % que no era). Al revés, si vendió todo y la lista suma menos de lo comprado, falta una
+// venta y la pérdida es falsa (un -49,9 % que era +17,3 %). Esos cierres salen sin ganancia ni % (null) y nadie los
+// publica; el resumen dice cuántos son. El 1 % de margen cubre las cantidades redondeadas de la web y los restos de un token.
+const KNOWN_COST_MARGIN = 1.01;
 export function computeCloses(items) {
   const open = new Map();
   const closes = [];
-  for (const t of [...items].sort((a, b) => a.at - b.at)) {
+  // La web da la más nueva primero y, en el mismo segundo, la venta delante de su compra: del revés quedan en orden.
+  for (const t of [...items].reverse().sort((a, b) => a.at - b.at)) {
     if (!t.mint || !Number.isFinite(t.sol)) continue;
-    const pos = open.get(t.mint) || { cost: 0, proceeds: 0, openAt: t.at };
+    const pos = open.get(t.mint) || { cost: 0, proceeds: 0, bought: 0, sold: 0, openAt: t.at };
     if (t.side === "buy") {
       if (!pos.cost && !pos.proceeds) pos.openAt = t.at;
       pos.cost += t.sol;
+      pos.bought += Number(t.tokens) || 0;
       open.set(t.mint, pos);
     } else if (t.side === "sell") {
       pos.proceeds += t.sol;
+      pos.sold += Number(t.tokens) || 0;
       if (Number(t.sellFrac) >= 1) {
-        if (pos.cost > 0) {
-          const profit = pos.proceeds - pos.cost;
-          closes.push({
-            mint: t.mint, sig: t.sig, venue: t.venue, cost: pos.cost, proceeds: pos.proceeds,
-            profit, pct: (profit / pos.cost) * 100, openAt: pos.openAt, closeAt: t.at
-          });
-        }
+        const known = pos.cost > 0 && pos.sold > 0 && pos.sold <= pos.bought * KNOWN_COST_MARGIN && pos.bought <= pos.sold * KNOWN_COST_MARGIN;
+        const profit = known ? pos.proceeds - pos.cost : null;
+        closes.push({
+          mint: t.mint, sig: t.sig, venue: t.venue, cost: pos.cost, proceeds: pos.proceeds,
+          profit, pct: known ? (profit / pos.cost) * 100 : null, openAt: pos.openAt, closeAt: t.at
+        });
         open.delete(t.mint);
       } else {
         open.set(t.mint, pos);
@@ -1031,13 +1076,15 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
       try {
         const withLink = item.alwaysLink || await nextNeedsLink(env, bot, cfg);
         const text = await writeTweet(env, bot, cfg, item, withLink, ai);
+        // Regla 4: los tweets de operaciones esperan siempre a una persona, aunque los demás salgan solos.
+        const itemMode = bot === "stayliquid" && item.topic === "trades" ? "manual" : mode;
         const id = await insertTweet(env, bot, {
-          text, mode, articleUrl: item.key, articleTitle: item.title,
+          text, mode: itemMode, articleUrl: item.key, articleTitle: item.title,
           articleSummary: item.facts ? item.facts.join("\n") : item.description,
           topic: item.topic, linkUrl: item.url
         });
         // Se programa en cuanto se crea, así nunca queda un automático sin hora.
-        if (mode === "auto") await scheduleTweets(env, bot, [id]);
+        if (itemMode === "auto") await scheduleTweets(env, bot, [id]);
         created.push(id);
       } catch (error) {
         failures.push(`${item.title}: ${error.message || error}`);
@@ -1060,16 +1107,21 @@ async function generateBatch(env, bot, count, mode, { fromCron = false, topic = 
   }
 }
 
-// Por qué un tweet de operaciones que preparó el bot no puede salir ni rehacerse (null si puede). Los escritos o
-// editados a mano no llevan clave (article_url). Con el terminal apagado (TERMINAL_ON, plantillas.js) no sale
-// ninguno, lleve o no la línea «stats:» y aunque ya estuviera en la cola. Si se vuelve a encender, seguirán
-// parados los de antes de la plantilla (una ganancia suelta).
-function tradesBlock(tweet) {
-  if (tweet.bot !== "stayliquid" || tweet.topic !== "trades" || !tweet.article_url) return null;
-  if (!TERMINAL_ON) return "el tweet de operaciones está apagado (regla 4)";
+// Un tweet de operaciones que preparó el bot (los escritos o editados a mano no llevan clave, article_url).
+const isBotTradesTweet = tweet => tweet.bot === "stayliquid" && tweet.topic === "trades" && Boolean(tweet.article_url);
+
+// Por qué un tweet de operaciones que preparó el bot no puede salir ni rehacerse (null si puede). Con el tweet de
+// operaciones apagado en Ajustes no sale ninguno, aunque ya estuviera en la cola. Encendido, siguen parados los de
+// antes de la plantilla (una ganancia suelta). Lo que pide la regla 4 al texto (aviso, historial, bruta o neta)
+// se mira al publicar, con el texto que haya entonces.
+function tradesBlock(tweet, cfg) {
+  if (!isBotTradesTweet(tweet)) return null;
+  if (!cfg || cfg.tradeTweets === "off") return "el tweet de operaciones está apagado (regla 4)";
   if (!statsFromFacts(tweet.article_summary)) return "es un tweet de operaciones de antes de la plantilla del terminal (ganancias sueltas)";
   return null;
 }
+
+const BY_HAND = "los tweets de operaciones los publica una persona, a mano (regla 4)";
 
 async function rememberBrokenTweet(env, bot, mode, item, error) {
   await insertTweet(env, bot, {
@@ -1080,7 +1132,7 @@ async function rememberBrokenTweet(env, bot, mode, item, error) {
 }
 
 async function rewriteTweet(env, bot, cfg, tweet) {
-  const blocked = tradesBlock(tweet);
+  const blocked = tradesBlock(tweet, cfg);
   if (blocked) throw new UserError(`No se rehace: ${blocked}. Edítalo o bórralo.`);
   const isNews = /^https?:\/\//.test(tweet.article_url);
   const item = {
@@ -1151,7 +1203,7 @@ function buildPrompt(bot, cfg, item, target) {
   // por la IA: son la plantilla fija del terminal en vivo (writeTweet).
   if (item.topic === "promo") {
     return [
-      "Write ONE promotional tweet for StayLiquid, a live terminal for Solana memecoins where a trading bot's buys and sells appear on-chain in real time.",
+      "Write ONE promotional tweet for StayLiquid, a live terminal for Solana memecoins that shows the buys and sells of a wallet that StayLiquid follows.",
       "Rules:", ...SL_PROMPT_RULES,
       "- Make people curious to check the live terminal. Do not write the web address: it is added automatically.",
       ...common, "", "FACTS:", ...item.facts.map(f => `- ${f}`)
@@ -1191,9 +1243,11 @@ async function writeTweet(env, bot, cfg, item, withLink, ai = newAIBatch()) {
 
   // El terminal en vivo de StayLiquid: plantilla fija, con sus cifras tal cual, sin IA.
   if (bot === "stayliquid" && item.topic === "trades" && item.stats) {
-    const text = terminalTweet(item.stats, { language: cfg.language });
+    const text = item.stats.kind === "trade"
+      ? tradeTweet(item.stats, { language: cfg.language })
+      : terminalTweet(item.stats, { language: cfg.language });
     const full = item.url ? `${text}\n${item.url}` : text;
-    const problems = brakeProblems(full);
+    const problems = [...brakeProblems(full), ...tradeTweetProblems(full, { historyUrl: cfg.historyPageUrl })];
     if (problems.length) throw new Error(`la plantilla del terminal rompe los frenos: ${problems.join("; ")}`);
     if (tweetLength(full) > 280) throw new Error("la plantilla del terminal no cabe en un tweet");
     return full;
@@ -1472,10 +1526,11 @@ async function getConfig(env, bot) {
   try { stored = row ? JSON.parse(row.value) : {}; } catch {}
   const cfg = { ...defaults, ...stored, bot };
   cfg.topicPlan = Object.fromEntries(Object.keys(BOTS[bot].topics).map(k => [k, Number(stored.topicPlan?.[k] ?? defaults.topicPlan[k]) || 0]));
-  // G1, 12-dic: StayLiquid no tuitea operaciones (hasta la regla 4) ni cripto general (es del Noticiero VOID),
-  // aunque los Ajustes guardados digan otra cosa.
+  // G1, 12-dic: StayLiquid no tuitea cripto general (es del Noticiero VOID), aunque los Ajustes guardados digan
+  // otra cosa; y con el tweet de operaciones apagado (el valor por defecto), tampoco operaciones.
   if (bot === "stayliquid") {
-    if (!TERMINAL_ON) cfg.topicPlan.trades = 0;
+    if (!TRADE_TWEET_MODES.includes(cfg.tradeTweets)) cfg.tradeTweets = "off";
+    if (cfg.tradeTweets === "off") cfg.topicPlan.trades = 0;
     cfg.topicPlan.crypto = 0;
   }
   cfg.maxPerDay = planTotal(bot, cfg.topicPlan); // el máximo diario es la suma del plan
@@ -1510,6 +1565,12 @@ function validateConfig(bot, body) {
   if (bot === "stayliquid") {
     num("minTradeSol", 0, 1000);
     num("terminalHours", 1, 168);
+    if (body.tradeTweets !== undefined) {
+      if (!TRADE_TWEET_MODES.includes(body.tradeTweets)) {
+        throw new UserError(`El tweet de operaciones solo puede estar en: ${TRADE_TWEET_MODES.join(", ")}.`);
+      }
+      out.tradeTweets = body.tradeTweets;
+    }
   }
 
   for (const key of ["windowStart", "windowEnd", "linkEvery"]) {
